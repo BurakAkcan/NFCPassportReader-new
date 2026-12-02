@@ -177,7 +177,10 @@ public class TagReader {
         // Header looks like:  <tag><length of data><nextTag> e.g.60145F01 -
         // the total length is the 2nd value plus the two header 2 bytes
         // We've read 4 bytes so we now need to read the remaining bytes from offset 4
-        let (len, o) = try! asn1Length([UInt8](resp.data[1..<4]))
+        guard resp.data.count >= 4 else {
+            throw NFCPassportReaderError.UnexpectedError
+        }
+        let (len, o) = try asn1Length(resp.data[1..<4])
         var remaining = Int(len)
         var amountRead = o + 1
         
@@ -206,6 +209,9 @@ public class TagReader {
             resp = try await self.send( cmd: cmd )
 
             Logger.tagReader.debug( "TagReader - got resp - \(binToHexRep(resp.data, asArray: true)), sw1 : \(resp.sw1), sw2 : \(resp.sw2)" )
+            guard !resp.data.isEmpty else {
+                throw NFCPassportReaderError.UnexpectedError
+            }
             data += resp.data
             
             remaining -= resp.data.count
@@ -285,7 +291,7 @@ public class TagReader {
             
         }
         
-        if rep.sw1 != 0x90 && rep.sw2 != 0x00 {
+        if rep.sw1 != 0x90 || rep.sw2 != 0x00 {
             Logger.tagReader.error( "Error reading tag: sw1 - 0x\(binToHexRep(sw1)), sw2 - 0x\(binToHexRep(sw2))" )
             let tagError: NFCPassportReaderError
             if (rep.sw1 == 0x63 && rep.sw2 == 0x00) {

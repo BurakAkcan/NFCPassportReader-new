@@ -136,9 +136,15 @@ public class SecureMessaging {
         // DO'87'
         // Mandatory if data is returned, otherwise absent
         if rapduBin[0] == 0x87 {
+            guard rapdu.data.count >= 4 else {
+                throw NFCPassportReaderError.D087Malformed
+            }
             let (encDataLength, o) = try asn1Length([UInt8](rapduBin[1...]))
             offset = 1 + o
-            
+
+            guard encDataLength > 0, encDataLength <= rapdu.data.count - offset else {
+                throw NFCPassportReaderError.D087Malformed
+            }
             if rapduBin[offset] != 0x1 {
                 throw NFCPassportReaderError.D087Malformed
             }
@@ -151,11 +157,8 @@ public class SecureMessaging {
         
         //DO'99'
         // Mandatory, only absent if SM error occurs
-        guard rapduBin.count >= offset + 5 else {
-            Logger.secureMessaging.error("size error")
-            let returnSw1 = (rapduBin.count >= offset+3) ? rapduBin[offset+2] : 0;
-            let returnSw2 = (rapduBin.count >= offset+4) ? rapduBin[offset+3] : 0;
-            return ResponseAPDU(data: [], sw1: returnSw1, sw2: returnSw2);
+        guard rapdu.data.count >= offset + 6 else {
+            throw NFCPassportReaderError.MissingMandatoryFields
         }
 
         do99 = [UInt8](rapduBin[offset..<offset+4])
@@ -164,15 +167,17 @@ public class SecureMessaging {
         offset += 4
         needCC = true
         
-        if do99[0] != 0x99 && do99[1] != 0x02 {
-            //SM error, return the error code
-            return ResponseAPDU(data: [], sw1: sw1, sw2: sw2)
+        guard do99[0] == 0x99, do99[1] == 0x02 else {
+            throw NFCPassportReaderError.MissingMandatoryFields
         }
         
         // DO'8E'
         //Mandatory if DO'87' and/or DO'99' is present
         if rapduBin[offset] == 0x8E {
-            let ccLength : Int = Int(binToHex(rapduBin[offset+1]))
+            let ccLength = Int(rapduBin[offset + 1])
+            guard ccLength == 8, offset + 2 + ccLength == rapdu.data.count else {
+                throw NFCPassportReaderError.InvalidResponseChecksum
+            }
             let CC = [UInt8](rapduBin[offset+2 ..< offset+2+ccLength])
             // do8e = [UInt8](rapduBin[offset ..< offset+2+ccLength])
             
@@ -193,7 +198,7 @@ public class SecureMessaging {
             Logger.secureMessaging.debug("\tCompute MAC with KSmac")
             var CCb = mac(algoName: algoName, key: self.ksmac, msg: K)
             if CCb.count > 8 {
-                CCb = [UInt8](CC[0..<8])
+                CCb = Array(CCb.prefix(8))
             }
             Logger.secureMessaging.debug("\t\tCC: \(binToHexRep(CCb))")
             

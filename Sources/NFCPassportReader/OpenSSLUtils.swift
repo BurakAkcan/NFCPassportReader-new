@@ -276,6 +276,17 @@ public class OpenSSLUtils {
             throw OpenSSLError.VerifyAndReturnSODEncapsulatedData("CMS - Verification of P7 failed - unable to verify signature")
         }
         
+        // Use the same document signer that the passport model checks for trust.
+        guard let trustedSigner = try getX509CertificatesFromPKCS7(pkcs7Der: Data(sod.body)).first,
+              let signers = CMS_get0_signers(cms) else {
+            throw OpenSSLError.VerifyAndReturnSODEncapsulatedData("CMS - Missing document signer")
+        }
+        defer { OPENSSL_sk_free(signers) }
+        guard sk_X509_num(signers) == 1,
+              X509_cmp(sk_X509_value(signers, 0), trustedSigner.cert) == 0 else {
+            throw OpenSSLError.VerifyAndReturnSODEncapsulatedData("CMS - Signer does not match the document certificate")
+        }
+
         Logger.openSSL.debug("Verification successful\n");
         let len = BIO_ctrl(out, BIO_CTRL_PENDING, 0, nil)
         var buffer = [UInt8](repeating: 0, count: len)
@@ -720,39 +731,20 @@ public class OpenSSLUtils {
             guard let publicNumber else { return [] }
             
             secret = [UInt8](repeating: 0, count: Int(DH_size(dh)))
-            let len = DH_compute_key(&secret, publicNumber, dh)
-            
-            Logger.openSSL.debug( "OpenSSLUtils.computeSharedSecret - DH secret len - \(len) - \(secret)" )
+            guard DH_compute_key_padded(&secret, publicNumber, dh) > 0 else { return [] }
         } else {
-            let ctx = EVP_PKEY_CTX_new(privateKeyPair, nil)
-            defer{ EVP_PKEY_CTX_free(ctx) }
-            
-            if EVP_PKEY_derive_init(ctx) != 1 {
-                // error
-                Logger.openSSL.error( "ERROR - \(OpenSSLUtils.getOpenSSLError())" )
-            }
-            
-            // Set the public key
-            if EVP_PKEY_derive_set_peer( ctx, publicKey ) != 1 {
-                // error
-                Logger.openSSL.error( "ERROR - \(OpenSSLUtils.getOpenSSLError())" )
-            }
-            
-            // get buffer length needed for shared secret
+            guard let ctx = EVP_PKEY_CTX_new(privateKeyPair, nil) else { return [] }
+            defer { EVP_PKEY_CTX_free(ctx) }
+
             var keyLen = 0
-            if EVP_PKEY_derive(ctx, nil, &keyLen) != 1 {
-                // Error
-                Logger.openSSL.error( "ERROR - \(OpenSSLUtils.getOpenSSLError())" )
-            }
-            
-            // Derive the shared secret
+            guard EVP_PKEY_derive_init(ctx) == 1,
+                  EVP_PKEY_derive_set_peer(ctx, publicKey) == 1,
+                  EVP_PKEY_derive(ctx, nil, &keyLen) == 1,
+                  keyLen > 0 else { return [] }
+
             secret = [UInt8](repeating: 0, count: keyLen)
-            if EVP_PKEY_derive(ctx, &secret, &keyLen) != 1 {
-                // Error
-                Logger.openSSL.error( "ERROR - \(OpenSSLUtils.getOpenSSLError())" )
-            }
-            
-            Logger.openSSL.debug( "OpenSSLUtils.computeSharedSecret - secret len - \(keyLen), secret - \(secret)" )
+            guard EVP_PKEY_derive(ctx, &secret, &keyLen) == 1, keyLen > 0 else { return [] }
+            return Array(secret.prefix(keyLen))
 
         }
         return secret

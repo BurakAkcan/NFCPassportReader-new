@@ -55,6 +55,7 @@ public class PassportReader : NSObject {
     private var skipSecureElements = true
     private var skipCA = false
     private var skipPACE = false
+    private var requirePassiveAuthenticationFirst = false
     
     // Extended mode is used for reading eMRTD's that support extended length APDUs
     private var useExtendedMode = false
@@ -110,8 +111,20 @@ public class PassportReader : NSObject {
         }
     }
 
-    public func readPassport( mrzKey : String, tags : [DataGroupId] = [], aaChallenge: [UInt8]? = nil, skipSecureElements : Bool = true, skipCA : Bool = false, skipPACE : Bool = false, useExtendedMode : Bool = false, customDisplayMessage : ((NFCViewDisplayMessage) -> String?)? = nil) async throws -> NFCPassportModel {
+    /// When `requirePassiveAuthenticationFirst` is enabled, a trusted SOD and
+    /// verified data groups are required before AA or CA runs in the same NFC session.
+    /// Supply an eight-byte `aaChallenge` to enable AA in this mode.
+    public func readPassport( mrzKey : String, tags : [DataGroupId] = [], aaChallenge: [UInt8]? = nil, skipSecureElements : Bool = true, skipCA : Bool = false, skipPACE : Bool = false, useExtendedMode : Bool = false, requirePassiveAuthenticationFirst: Bool = false, customDisplayMessage : ((NFCViewDisplayMessage) -> String?)? = nil) async throws -> NFCPassportModel {
         
+        if requirePassiveAuthenticationFirst {
+            guard masterListURL != nil else {
+                throw NFCPassportReaderError.InvalidDataPassed("Passive authentication requires a trusted master list")
+            }
+            if let aaChallenge, aaChallenge.count != 8 {
+                throw NFCPassportReaderError.InvalidDataPassed("Active authentication requires an eight-byte challenge")
+            }
+        }
+
         self.passport = NFCPassportModel()
         self.pendingSuccessfulPassport = nil
         self.pendingReadError = nil
@@ -119,6 +132,7 @@ public class PassportReader : NSObject {
         self.aaChallenge = aaChallenge
         self.skipCA = skipCA
         self.skipPACE = skipPACE
+        self.requirePassiveAuthenticationFirst = requirePassiveAuthenticationFirst
         self.useExtendedMode = useExtendedMode
         
         self.dataGroupsToRead.removeAll()
@@ -341,10 +355,15 @@ extension PassportReader {
         // Now to read the datagroups
         try await readDataGroups(tagReader: tagReader)
 
-        try await doActiveAuthenticationIfNeccessary(tagReader : tagReader)
+        if !requirePassiveAuthenticationFirst {
+            try await doActiveAuthenticationIfNeccessary(tagReader: tagReader)
+        }
 
-        // If we have a masterlist url set then use that and verify the passport now
-        self.passport.verifyPassport(masterListURL: self.masterListURL, useCMSVerification: self.passiveAuthenticationUsesOpenSSL)
+        passport.verifyPassport(masterListURL: masterListURL, useCMSVerification: passiveAuthenticationUsesOpenSSL)
+
+        if requirePassiveAuthenticationFirst {
+            try await authenticateVerifiedChip(tagReader: tagReader)
+        }
 
         self.updateReaderSessionMessage(alertMessage: NFCViewDisplayMessage.successfulRead)
         self.pendingSuccessfulPassport = self.passport
@@ -362,6 +381,60 @@ extension PassportReader {
     }
     
     
+    private func authenticateVerifiedChip(tagReader: TagReader) async throws {
+        guard passport.passportCorrectlySigned,
+              passport.documentSigningCertificateVerified,
+              passport.passportDataNotTampered,
+              let dg1 = passport.getDataGroup(.DG1),
+              passport.getDataGroup(.DG2) != nil else {
+            throw NFCPassportReaderError.PassiveAuthenticationFailed
+        }
+
+        if aaChallenge != nil && passport.activeAuthenticationSupported {
+            do {
+                try await doActiveAuthenticationIfNeccessary(tagReader: tagReader)
+            } catch NFCPassportReaderError.ResponseError(_, _, _) {
+                Logger.passportReader.info("Chip rejected Active Authentication")
+            }
+            if passport.activeAuthenticationPassed {
+                return
+            }
+        }
+
+        if !skipCA, let dg14 = passport.getDataGroup(.DG14) as? DataGroup14 {
+            do {
+                try await doChipAuthentication(dg14: dg14, tagReader: tagReader, confirmWithDG1: dg1)
+            } catch {
+                passport.chipAuthenticationStatus = .failed
+                throw error
+            }
+            if passport.chipAuthenticationStatus == .success {
+                return
+            }
+        }
+
+        throw NFCPassportReaderError.ActiveOrChipAuthenticationFailed
+    }
+
+    private func doChipAuthentication(
+        dg14: DataGroup14,
+        tagReader: TagReader,
+        confirmWithDG1: DataGroup? = nil
+    ) async throws {
+        let handler = ChipAuthenticationHandler(dg14: dg14, tagReader: tagReader)
+        guard handler.isChipAuthenticationSupported else { return }
+
+        try await handler.doChipAuthentication()
+        if let confirmWithDG1 {
+            // A protected response under the new CA keys confirms the chip derived them too.
+            let confirmedDG1 = try await tagReader.readDataGroup(dataGroup: .DG1)
+            guard confirmedDG1 == confirmWithDG1.data else {
+                throw NFCPassportReaderError.ChipAuthenticationFailed
+            }
+        }
+        passport.chipAuthenticationStatus = .success
+    }
+
     func doActiveAuthenticationIfNeccessary( tagReader : TagReader) async throws {
         guard self.passport.activeAuthenticationSupported else {
             return
@@ -403,30 +476,17 @@ extension PassportReader {
             self.addDatagroupsToRead(com: com, to: &DGsToRead)
         }
         
-        if DGsToRead.contains( .DG14 ) {
-            
-            if !skipCA {
-                // If we have been explicitly asked to read DG14 and we will be remove it from the list as we are reading it now.
-                DGsToRead.removeAll { $0 == .DG14 }
+        if !requirePassiveAuthenticationFirst && !skipCA && DGsToRead.contains(.DG14) {
+            DGsToRead.removeAll { $0 == .DG14 }
 
-                // Do Chip Authentication
-                if let dg14 = try await readDataGroup(tagReader:tagReader, dgId:.DG14) as? DataGroup14 {
-                    self.passport.addDataGroup( .DG14, dataGroup:dg14 )
-                    let caHandler = ChipAuthenticationHandler(dg14: dg14, tagReader: tagReader)
-                     
-                    if caHandler.isChipAuthenticationSupported {
-                        do {
-                            // Do Chip authentication and then continue reading datagroups
-                            try await caHandler.doChipAuthentication()
-                            self.passport.chipAuthenticationStatus = .success
-                        } catch {
-                            Logger.passportReader.info( "Chip Authentication failed - re-establishing BAC")
-                            self.passport.chipAuthenticationStatus = .failed
-                            
-                            // Failed Chip Auth, need to re-establish BAC
-                            try await doBACAuthentication(tagReader: tagReader)
-                        }
-                    }
+            if let dg14 = try await readDataGroup(tagReader: tagReader, dgId: .DG14) as? DataGroup14 {
+                passport.addDataGroup(.DG14, dataGroup: dg14)
+                do {
+                    try await doChipAuthentication(dg14: dg14, tagReader: tagReader)
+                } catch {
+                    Logger.passportReader.info("Chip Authentication failed - re-establishing BAC")
+                    passport.chipAuthenticationStatus = .failed
+                    try await doBACAuthentication(tagReader: tagReader)
                 }
             }
         }
@@ -437,7 +497,11 @@ extension PassportReader {
         }
 
         if self.readAllDatagroups != true {
-            DGsToRead = DGsToRead.filter { dataGroupsToRead.contains($0) }
+            var requestedGroups = Set(dataGroupsToRead)
+            if requirePassiveAuthenticationFirst {
+                requestedGroups.formUnion([.SOD, .DG1, .DG2, .DG14, .DG15])
+            }
+            DGsToRead = DGsToRead.filter { requestedGroups.contains($0) }
         }
         for dgId in DGsToRead {
             self.updateReaderSessionMessage( alertMessage: NFCViewDisplayMessage.readingDataGroupProgress(dgId, 0) )
